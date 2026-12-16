@@ -1,10 +1,5 @@
 package dev.taskdesk.mobile.ui
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -37,7 +32,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
@@ -69,8 +63,10 @@ import dev.taskdesk.mobile.api.PersonRef
 import dev.taskdesk.mobile.api.SecretChecked
 import dev.taskdesk.mobile.api.SecretRow
 import dev.taskdesk.mobile.api.SecretSaved
+import dev.taskdesk.mobile.api.SecretValue
 import dev.taskdesk.mobile.api.SecretsPage
 import dev.taskdesk.mobile.api.SensitiveSites
+import dev.taskdesk.mobile.api.HomeIpStatus
 import dev.taskdesk.mobile.api.WebhookCreated
 import dev.taskdesk.mobile.api.WebhookItem
 import dev.taskdesk.mobile.api.WebhookUpdated
@@ -79,19 +75,30 @@ import dev.taskdesk.mobile.api.WhatsAppInvite
 import dev.taskdesk.mobile.api.WhatsAppStatus
 import dev.taskdesk.mobile.api.WhatsAppSummary
 import dev.taskdesk.mobile.api.json
+import dev.taskdesk.mobile.api.GithubAppRule
+import dev.taskdesk.mobile.api.GithubAppState
+import dev.taskdesk.mobile.api.GithubDevice
 import dev.taskdesk.mobile.tr
 import dev.taskdesk.mobile.vault.Note
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import dev.taskdesk.mobile.secure.Auth
+import dev.taskdesk.mobile.secure.Cancelled
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
-// Settings › Memory, Chat apps (with WhatsApp, Telegram, Slack, Discord and Email as its pages), Keys, Webhooks, Agent
+// Settings › Memory, GitHub, Messenger apps (with WhatsApp, Telegram, Slack, Discord and Email as its pages), Keys, Webhooks, Agent
 // browser and Team, and the module switches on top of their pages: the web's pages (web/App.tsx featureSwitch, Memory.tsx, Messenger.tsx, WhatsApp.tsx,
 // Secrets.tsx, Webhooks.tsx, AgentBrowser.tsx, People.tsx) with their calls (web/api.ts) and blocks in the spec's order
-// (web/settings.cases.json, SettingsTree.kt). Secrets go from the phone to the server only, never back: Keys shows
-// whether a key is set, its level and check, never its value.
+// (web/settings.cases.json, SettingsTree.kt). Keys shows whether a key is set, its level and check; its value only on
+// Show (a key that fills at once, after fingerprint, face or the screen lock: secure/Keys.kt Auth), until Hide or the
+// app leaves the front, and Copy puts it on the clipboard marked sensitive for 60 s (Passwords.kt copySecret).
 
 /** A raw call to the phone listener (SettingsActions.call): the answer's JSON text; throws with the server's words. */
 internal typealias SettingsCall = suspend (String, String, Map<String, Any?>?) -> String
@@ -197,11 +204,11 @@ private fun ColumnPage(title: String, onBack: () -> Unit, actions: @Composable (
 
 // ---- Module switches (web/features.ts), each on top of its own domain ----
 
-/** The modules (web/features.ts FEATURES): id, label (the spec's row), what it does. Inbox is the computer's only (the
- *  web's Sessions › Inbox); the others sit on top of their page: Developer tools in App, Personal assistant in Chat
+/** The modules (web/features.ts FEATURES): id, label (the spec's row), what it does. Inbox is under App › Advanced, the others sit on top of their page: Developer tools in App, Personal assistant in Chat
  *  apps, Passwords in Passwords and keys, Computer use in Your computer. */
 private val FEATURES = mapOf(
-    "developer" to (SettingsTree.App.DEVELOPER to "Folders and branches on New task, the terminal, code changes, places, the machine list and model details"), // i18n-ignore: translated where shown
+    "inbox" to (SettingsTree.App.INBOX to "Experimental beta. Not ready to use. Agents sort incoming mail and chats and draft replies."), // i18n-ignore: translated where shown
+    "developer" to (SettingsTree.App.DEVELOPER to "Folders and branches on New chat, the terminal, code changes, places, the machine list and model details"), // i18n-ignore: translated where shown
     "assistant" to (SettingsTree.Chats.ASSISTANT to "Talk to your agent from WhatsApp, Telegram, Slack, Discord or email"), // i18n-ignore: translated where shown
     "passwords" to (SettingsTree.Passwords.MODULE to "Taskdesk's own vaults: logins, cards and passkeys for agents and your phone"), // i18n-ignore: translated where shown
     "computerUse" to (SettingsTree.Mac.COMPUTER_USE to "Agents use apps on your computer in the background (Cua Driver); the computer asks for its permissions once"), // i18n-ignore: translated where shown
@@ -213,6 +220,7 @@ private fun assistantInUse(wa: WhatsAppSummary?, chat: ChatSummary?): Boolean =
 
 /** Whether a module is in use without the person's own switch (the web's `featureUse`). */
 private suspend fun featureInUse(call: SettingsCall, id: String, s: FeatureSettingsView): Boolean = when (id) {
+    "inbox" -> s.inboxUsed == true
     "developer" -> s.gitSeen == true
     "computerUse" -> true
     "passwords" -> {
@@ -245,8 +253,8 @@ internal fun FeatureSwitch(call: SettingsCall, id: String, offline: Boolean, onC
     val on = mine ?: used
     val state = when {
         mine != null -> tr("Set by you")
-        used -> when (id) { "developer" -> tr("On by itself: a task ran in a git folder"); "computerUse" -> tr("On until you turn it off"); else -> tr("On by itself: in use") }
-        id == "developer" -> tr("Off until a task runs in a git folder")
+        used -> when (id) { "developer" -> tr("On by itself: a chat ran in a git folder"); "computerUse" -> tr("On until you turn it off"); else -> tr("On by itself: in use") }
+        id == "developer" -> tr("Off until a chat runs in a git folder")
         else -> tr("Off until you use it")
     }
     SwitchRow(tr(label), "${tr(about)}. $state", on, !offline) { v ->
@@ -262,16 +270,20 @@ internal fun FeatureSwitch(call: SettingsCall, id: String, offline: Boolean, onC
 
 private val MEMORY_MODES = listOf(
     Triple("taskdesk", "Taskdesk memory", "One memory for every model: Claude Code, Codex, Antigravity and local models read and write the same notes, also after a switch"), // i18n-ignore: translated where shown
-    Triple("native", "Each model its own", "Claude Code keeps its own memory; the other models get none from Taskdesk"), // i18n-ignore: translated where shown
-    Triple("off", "Off", "No memory: agents start every session without notes"), // i18n-ignore: translated where shown
+    Triple("native", "Each model its own", "Each agent keeps its own memory, if it has one; Taskdesk adds none"), // i18n-ignore: translated where shown
+    Triple("off", "Off", "No memory: agents start every chat without notes"), // i18n-ignore: translated where shown
 )
 private val MEMORY_TYPES = listOf("user", "feedback", "project", "reference")
 
-/** The notes that match the search words (all words, in name, description or type), newest first (web filterNotes). */
-internal fun filterNotes(notes: List<MemoryNoteMeta>, q: String): List<MemoryNoteMeta> {
+/** The notes that match the search words (all words, in name, description or type) and the type filter ("all" or a
+ *  type), newest first (web filterNotes). */
+internal fun filterNotes(notes: List<MemoryNoteMeta>, q: String, type: String = "all"): List<MemoryNoteMeta> {
     val words = q.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
-    return notes.filter { n -> words.all { w -> "${n.name} ${n.description} ${n.type ?: ""}".lowercase().contains(w) } }.sortedByDescending { it.mtimeMs }
+    return notes.filter { n -> (type == "all" || n.type == type) && words.all { w -> "${n.name} ${n.description} ${n.type ?: ""}".lowercase().contains(w) } }.sortedByDescending { it.mtimeMs }
 }
+
+/** The type filter shows from this many notes on, as on the web (web/Memory.tsx NOTES_PAGE). */
+internal const val MEMORY_FILTER_FROM = 12
 
 private fun kb(b: Long): String = if (b < 1024) "$b B" else if (b < 10240) String.format(I18n.locale, "%.1f KB", b / 1024.0) else "${b / 1024} KB"
 
@@ -292,6 +304,7 @@ internal fun MemoryPage(call: SettingsCall, offline: Boolean, onBack: () -> Unit
     var state by remember { mutableStateOf<MemoryState?>(null) }
     var note by remember { mutableStateOf<Note?>(null) }
     var q by remember { mutableStateOf("") }
+    var type by remember { mutableStateOf("all") }
     var open by remember { mutableStateOf<String?>(null) }
     var adding by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -303,7 +316,7 @@ internal fun MemoryPage(call: SettingsCall, offline: Boolean, onBack: () -> Unit
         if (state != null) TextButton(onClick = { adding = true }, enabled = !offline) { Text(tr("Add note")) }
     }) {
         NoteRow(note)
-        val s = state ?: run { if (note == null) Plain(tr("Loading…")); return@ColumnPage }
+        val s = state ?: run { if (note == null) SkeletonRows(3); return@ColumnPage }
         Block("")
         PickRow(tr(M.HOW), s.setting, MEMORY_MODES.map { it.first to tr(it.second) }, enabled = !offline) { m ->
             act {
@@ -323,9 +336,16 @@ internal fun MemoryPage(call: SettingsCall, offline: Boolean, onBack: () -> Unit
             }
         }
 
-        val shown = filterNotes(s.notes, q)
-        Head(if (q.isNotBlank()) tr("Notes · {n} of {total}", "n" to shown.size, "total" to s.notes.size) else tr(M.NOTES))
+        val shown = filterNotes(s.notes, q, type)
+        Head(if (q.isNotBlank() || type != "all") tr("Notes · {n} of {total}", "n" to shown.size, "total" to s.notes.size) else tr(M.NOTES))
         Field(q, { q = it }, tr("Search notes"))
+        // The type filter (web mem-filter): All and each type that has notes, with its count.
+        if (s.notes.size > MEMORY_FILTER_FROM) {
+            val types = listOf("all" to "${tr("All")} (${s.notes.size})") + MEMORY_TYPES.mapNotNull { t ->
+                s.notes.count { it.type == t }.takeIf { it > 0 }?.let { c -> t to "${tr(t).replaceFirstChar { it.uppercase(I18n.locale) }} ($c)" }
+            }
+            PickRow(tr("Type"), type, types) { type = it }
+        }
         SetFoot("${s.lint.notes} · ${kb(s.lint.bytes)} · ${tr("index {size}", "size" to kb(s.lint.indexBytes))} · ${s.dir}") // i18n-ignore: sizes and a path
         gone?.let { g ->
             LabeledRow(tr("Forgot “{name}”.", "name" to g)) {
@@ -340,12 +360,12 @@ internal fun MemoryPage(call: SettingsCall, offline: Boolean, onBack: () -> Unit
         }
 
         Head(tr(M.ADVANCED))
-        LabeledRow(tr(M.IMPORT), tr("Bring in what Claude Code saved in its own memory folders (also runs every 6 hours)")) {
+        LabeledRow(tr(M.IMPORT), tr("Bring in what Claude Code, Codex and Antigravity kept in their own memories (also runs every 6 hours)")) {
             OutlinedButton(onClick = {
                 busy = true
                 scope.launch {
                     runCatching { call.send<MemoryImport>("/api/memory/import") }
-                        .onSuccess { r -> val k = r.imported.size + r.updated.size; note = Note(true, if (k == 0) tr("Nothing new in Claude Code's memory.") else if (k == 1) tr("{n} note from Claude Code imported.", "n" to k) else tr("{n} notes from Claude Code imported.", "n" to k)); load() }
+                        .onSuccess { r -> val k = r.imported.size + r.updated.size; note = Note(true, if (k == 0) tr("Nothing new in the models' own memories.") else if (k == 1) tr("{n} note imported from the models' own memories.", "n" to k) else tr("{n} notes imported from the models' own memories.", "n" to k)); load() }
                         .onFailure { note = failed(it) }
                     busy = false
                 }
@@ -434,9 +454,9 @@ private fun NoteEditor(call: SettingsCall, note: MemoryNote?, offline: Boolean, 
     }
 }
 
-// ---- Chat apps ----
+// ---- Messenger apps ----
 
-/** One messenger of Chat apps: its page id, name, state ("Linked", …) and whether it needs the person. */
+/** One messenger of Messenger apps: its page id, name, state ("Linked", …) and whether it needs the person. */
 internal data class ChatApp(val id: String, val label: String, val state: String?, val warn: Boolean)
 
 /** The words for WhatsApp's state (web waStateText). */
@@ -447,11 +467,19 @@ private fun waStateText(state: String, linked: Boolean, number: String?): Pair<S
     else -> tr("Not linked") to false
 }
 
-/** What Chat apps shows: whether the personal assistant is on, and the messengers the server offers while it is. */
+/** A phone number as WhatsApp keys it (web waNumber, the server's normalizeNumber): digits with the country code, else null. */
+internal fun waNumber(raw: String): String? {
+    var d = raw.filter { it in '0'..'9' || it == '+' }
+    d = if (d.startsWith("+")) d.drop(1) else if (d.startsWith("00")) d.drop(2) else d
+    d = d.filter { it in '0'..'9' }
+    return d.takeIf { Regex("^[1-9][0-9]{6,14}$").matches(it) }
+}
+
+/** What Messenger apps shows: whether the personal assistant is on, and the messengers the server offers while it is. */
 internal data class ChatApps(val assistant: Boolean, val apps: List<ChatApp>)
 
 /**
- * The messengers Chat apps lists (the web's `chatApps`): none while the personal assistant is off (its own switch on top
+ * The messengers Messenger apps lists (the web's `chatApps`): none while the personal assistant is off (its own switch on top
  * of the page, else in use), then WhatsApp where the server runs it and the other messengers the server offers. null
  * when the server does not answer (an older one): the section is left out.
  */
@@ -470,7 +498,7 @@ internal suspend fun loadChatApps(call: SettingsCall): ChatApps? {
     return ChatApps(true, out)
 }
 
-/** Settings › Chat apps: the Personal assistant switch on top, then one row per messenger, each opening its page (setup,
+/** Settings › Messenger apps: the Personal assistant switch on top, then one row per messenger, each opening its page (setup,
  *  link, who may write). `onChanged`: the switch changed, the list loads again. */
 @Composable
 internal fun ChatAppsPage(call: SettingsCall, apps: List<ChatApp>, offline: Boolean, onChanged: () -> Unit, onOpen: (String) -> Unit, onBack: () -> Unit) {
@@ -512,7 +540,7 @@ private class KeyField(val name: String, val label: String, val placeholder: Str
 private fun messenger(id: String): MessengerSpec? = when (id) {
     "telegram" -> MessengerSpec(
         label = SettingsTree.Chats.TELEGRAM,
-        intro = tr("Talk to your personal assistant from Telegram. You make a Telegram bot of your own (free, one minute with @BotFather), connect it here, and link your Telegram account to it. The assistant answers there, with the same access as your tasks."),
+        intro = tr("Talk to your personal assistant from Telegram. You make a Telegram bot of your own (free, one minute with @BotFather), connect it here, and link your Telegram account to it. The assistant answers there, with the same access as your chats."),
         keys = listOf(KeyField("token", tr("Bot token"), "123456789:AA…")),
         steps = { listOf(
             Step(tr("In Telegram, open {bot} and send {cmd}.", "bot" to "@BotFather", "cmd" to "/newbot"), listOf("@BotFather" to "https://t.me/BotFather")),
@@ -524,7 +552,7 @@ private fun messenger(id: String): MessengerSpec? = when (id) {
     )
     "slack" -> MessengerSpec(
         label = SettingsTree.Chats.SLACK,
-        intro = tr("Talk to your personal assistant in a direct message in Slack. You add a small Slack app of your own to your workspace (two minutes, from the link below), connect it here, and link your Slack account to it. The assistant answers there, with the same access as your tasks."),
+        intro = tr("Talk to your personal assistant in a direct message in Slack. You add a small Slack app of your own to your workspace (two minutes, from the link below), connect it here, and link your Slack account to it. The assistant answers there, with the same access as your chats."),
         keys = listOf(KeyField("app", tr("App-level token"), "xapp-1-…"), KeyField("bot", tr("Bot token"), "xoxb-…")),
         steps = { st -> listOf(
             Step(tr("{link} in Slack: pick your workspace, then Next and Create.", "link" to tr("Create the Taskdesk app")), listOfNotNull(st.manifest?.let { tr("Create the Taskdesk app") to it })),
@@ -536,7 +564,7 @@ private fun messenger(id: String): MessengerSpec? = when (id) {
     )
     "discord" -> MessengerSpec(
         label = SettingsTree.Chats.DISCORD,
-        intro = tr("Talk to your personal assistant in a direct message in Discord. You make a Discord bot of your own (free, two minutes in Discord's developer portal), connect it here, add it to one of your servers and link your Discord account to it. The assistant answers there, with the same access as your tasks."),
+        intro = tr("Talk to your personal assistant in a direct message in Discord. You make a Discord bot of your own (free, two minutes in Discord's developer portal), connect it here, add it to one of your servers and link your Discord account to it. The assistant answers there, with the same access as your chats."),
         keys = listOf(KeyField("token", tr("Bot token"), "MTA…")),
         steps = { listOf(
             Step(tr("Open the {portal} and make a {app} (any name, e.g. Taskdesk).", "portal" to tr("Discord developer portal"), "app" to "New Application"), listOf(tr("Discord developer portal") to "https://discord.com/developers/applications?new_application=true")),
@@ -548,7 +576,7 @@ private fun messenger(id: String): MessengerSpec? = when (id) {
     )
     "email" -> MessengerSpec(
         label = SettingsTree.Chats.EMAIL,
-        intro = tr("Talk to your personal assistant by email. You give it a new mailbox of its own (at Gmail, iCloud, Fastmail, GMX, …), connect it here with an app password, and link your own address. The assistant answers your mails in the same thread, with the same access as your tasks."),
+        intro = tr("Talk to your personal assistant by email. You give it a new mailbox of its own (at Gmail, iCloud, Fastmail, GMX, …), connect it here with an app password, and link your own address. The assistant answers your mails in the same thread, with the same access as your chats."),
         keys = listOf(
             KeyField("address", tr("Mailbox address"), "agent@example.com", text = true),
             KeyField("password", tr("App password"), "abcd efgh ijkl mnop", tip = tr("It stays on this server, readable only by Taskdesk")),
@@ -577,7 +605,7 @@ private fun channelStateText(s: ChannelStatus): String = when {
 }
 
 /**
- * Settings › Chat apps › Telegram, Slack, Discord or Email (web MessengerPage): connect the bot (its keys go to the
+ * Settings › Messenger apps › Telegram, Slack, Discord or Email (web MessengerPage): connect the bot (its keys go to the
  * server, never back), link your own account with a one-time code, who may write, and adding one by ID.
  */
 @Composable
@@ -618,7 +646,7 @@ internal fun MessengerPage(call: SettingsCall, id: String, offline: Boolean, ope
     fun saveAllow(list: List<String>, after: () -> Unit = {}) = run("/api/channels/$id/allow", mapOf("ids" to list), tr("Saved who may write to the assistant."), after)
     val kind = if (spec.email) "mailbox" else if (id == "slack") "app" else "bot"
     ColumnPage(name, onBack) {
-        val s = st ?: run { NoteRow(note); if (note == null) Plain(tr("Loading…")); return@ColumnPage }
+        val s = st ?: run { NoteRow(note); if (note == null) SkeletonRows(3); return@ColumnPage }
         InfoRow(name, channelStateText(s))
         SetFoot(spec.intro)
         AssistantNote(spec.email)
@@ -708,7 +736,7 @@ private fun dataImage(url: String?): androidx.compose.ui.graphics.ImageBitmap? {
 }
 
 /**
- * Settings › Chat apps › WhatsApp (web WhatsAppPage): link a number of its own (QR code or a code by phone number),
+ * Settings › Messenger apps › WhatsApp (web WhatsAppPage): link a number of its own (QR code or a code by phone number),
  * unlink it, share it with another person of the server, and who may write.
  */
 @Composable
@@ -721,6 +749,8 @@ internal fun WhatsAppPage(call: SettingsCall, me: dev.taskdesk.mobile.api.Me?, o
     var phone by remember { mutableStateOf("") }
     var byCode by remember { mutableStateOf(false) }
     var add by remember { mutableStateOf("") }
+    var mine by remember { mutableStateOf("") }
+    var second by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
     var others by remember { mutableStateOf<List<PersonRef>>(emptyList()) }
     suspend fun load() {
@@ -742,12 +772,23 @@ internal fun WhatsAppPage(call: SettingsCall, me: dev.taskdesk.mobile.api.Me?, o
         }
     }
     fun saveAllow(list: List<String>, after: () -> Unit = {}) = run("/api/whatsapp/allow", mapOf("numbers" to list), tr("Saved who may write to the assistant."), after)
+    fun saveMine() {
+        val n = waNumber(mine)
+        if (n == null) { note = Note(false, tr("Write your number with its country code, e.g. +1 555 0100.")); return }
+        saveAllow(listOf(n)) { mine = "" }
+    }
+    // The person's own WhatsApp (the number they write from) can never be the linked one; the server refuses it too.
+    fun link(allow: List<String>) {
+        val n = if (byCode) waNumber(phone) else null
+        if (n != null && n in allow) { note = Note(false, tr("That is your own WhatsApp number. Link the second WhatsApp with its own number instead.")); return }
+        run("/api/whatsapp/link", mapOf("phone" to if (byCode) phone else null))
+    }
     ColumnPage(SettingsTree.Chats.WHATSAPP, onBack) {
-        val s = st ?: run { NoteRow(note); if (note == null) Plain(tr("Loading…")); return@ColumnPage }
+        val s = st ?: run { NoteRow(note); if (note == null) SkeletonRows(3); return@ColumnPage }
         val linked = s.state == "connected" || s.number != null
         val (stateText, _) = waStateText(s.state, linked, s.number)
         InfoRow(SettingsTree.Chats.WHATSAPP, stateText)
-        SetFoot(tr("Talk to your personal assistant from WhatsApp.") + " " + tr("Give Taskdesk a WhatsApp number of its own (a second SIM, an eSIM or a WhatsApp Business number) and link it here. Then you write to that number from your own WhatsApp: the assistant answers there, with the same access as your tasks."))
+        SetFoot(tr("Talk to your personal assistant from WhatsApp.") + " " + tr("Give Taskdesk a WhatsApp number of its own (a second SIM, an eSIM or a WhatsApp Business number) and link it here. Then you write to that number from your own WhatsApp: the assistant answers there, with the same access as your chats."))
         AssistantNote(false)
         when {
             s.line != null -> {
@@ -760,36 +801,67 @@ internal fun WhatsAppPage(call: SettingsCall, me: dev.taskdesk.mobile.api.Me?, o
                     TextButton(onClick = { confirm = true }, enabled = !busy && !offline) { Text(tr("Unlink")) }
                 }
             }
-            else -> {
-                Head(tr("Link a number"))
-                if (s.state != "linking") {
-                    PickRow(tr("How"), if (byCode) "code" else "qr", listOf("qr" to tr("QR code"), "code" to tr("Code by phone number"))) { byCode = it == "code" }
-                    if (byCode) Field(phone, { phone = it }, tr("The number Taskdesk uses"), "+1 555 0100", keyboard = KeyboardType.Phone)
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                        Button(onClick = { run("/api/whatsapp/link", mapOf("phone" to if (byCode) phone else null)) }, enabled = !busy && !offline && (!byCode || phone.isNotBlank())) {
-                            Text(if (busy) tr("Starting…") else if (byCode) tr("Get the code") else tr("Show the QR code"))
-                        }
-                    }
-                } else {
-                    if (s.code != null) {
-                        Steps(listOf(Step(tr("On the phone with the number Taskdesk uses, open WhatsApp › Settings › Linked devices › Link a device.")), Step(tr("Tap “Link with phone number instead” and type this code:"))), {})
-                        CodeBox(s.code) { clip.setText(AnnotatedString(s.code)) }
-                    } else {
-                        dataImage(s.qr)?.let { img ->
-                            Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
-                                androidx.compose.foundation.Image(img, tr("WhatsApp link QR code"), modifier = Modifier.padding(8.dp).fillMaxWidth(0.7f).background(androidx.compose.ui.graphics.Color.White))
-                            }
-                        } ?: Plain(tr("Loading…"))
-                        Steps(listOf(Step(tr("On the phone with the number Taskdesk uses, open WhatsApp.")), Step(tr("Settings › Linked devices › Link a device.")), Step(tr("Scan this code. This page turns to “Linked” by itself."))), {})
-                    }
-                    TextButton(onClick = { run("/api/whatsapp/unlink") }, enabled = !busy, modifier = Modifier.padding(horizontal = 8.dp)) { Text(tr("Cancel")) }
+            s.allow.isEmpty() -> {
+                Head(tr("Step 1: Your own WhatsApp number"))
+                Field(mine, { mine = it }, tr("Your WhatsApp number"), "+1 555 0100", keyboard = KeyboardType.Phone, onDone = { if (mine.isNotBlank()) saveMine() })
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.End) {
+                    Button(onClick = { saveMine() }, enabled = mine.isNotBlank() && !busy && !offline) { Text(tr("Continue")) }
                 }
-                SetFoot(tr("Taskdesk shows up on the phone as a linked device (like WhatsApp Web), named “Taskdesk”. You can remove it there any time: Settings › Linked devices."))
-                s.error?.let { NoteRow(Note(false, it)) }
+                SetFoot(tr("The number you use WhatsApp with every day. You write to the assistant from it, so it stays as it is and is never linked to Taskdesk."))
+            }
+            else -> {
+                val own = s.allow.joinToString(", ") { "+$it" }
+                val linking = s.state == "linking"
+                Head(tr("Step 2: A second WhatsApp for Taskdesk"))
+                Plain(tr("Do not link your own WhatsApp ({number}). A WhatsApp account cannot chat with itself: Taskdesk needs a WhatsApp account of its own, with a second number.", "number" to own))
+                Steps(
+                    listOf(
+                        Step(tr("Get a second number: a second SIM, an eSIM or a prepaid number.")),
+                        Step(tr("Install WhatsApp Business as a second app on your phone. It runs next to your normal WhatsApp.")),
+                        Step(tr("Register WhatsApp Business with the second number. It stays empty: it is the assistant's account.")),
+                        Step(tr("Link that account below, never your own WhatsApp.")),
+                    ),
+                    {},
+                )
+                Row(
+                    Modifier.fillMaxWidth().clickable(enabled = !linking) { second = !second }.padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    androidx.compose.material3.Checkbox(checked = second || linking, onCheckedChange = { second = it }, enabled = !linking)
+                    Text(tr("I set up a second WhatsApp with another number, not {number}", "number" to own), color = LocalPalette.current.ink, style = MaterialTheme.typography.bodyMedium)
+                }
+                if (!second && !linking) s.error?.let { NoteRow(Note(false, it)) }
+                if (second || linking) {
+                    Head(tr("Step 3: Link the second WhatsApp"))
+                    if (!linking) {
+                        PickRow(tr("How"), if (byCode) "code" else "qr", listOf("qr" to tr("QR code"), "code" to tr("Code by phone number"))) { byCode = it == "code" }
+                        if (byCode) Field(phone, { phone = it }, tr("The second number"), "+1 555 0100", keyboard = KeyboardType.Phone)
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+                            Button(onClick = { link(s.allow) }, enabled = !busy && !offline && (!byCode || phone.isNotBlank())) {
+                                Text(if (busy) tr("Starting…") else if (byCode) tr("Get the code") else tr("Show the QR code"))
+                            }
+                        }
+                    } else {
+                        if (s.code != null) {
+                            Steps(listOf(Step(tr("Open the second WhatsApp (WhatsApp Business), not your own: Settings › Linked devices › Link a device.")), Step(tr("Tap “Link with phone number instead” and type this code:"))), {})
+                            CodeBox(s.code) { clip.setText(AnnotatedString(s.code)) }
+                        } else {
+                            dataImage(s.qr)?.let { img ->
+                                Box(Modifier.fillMaxWidth().padding(8.dp), contentAlignment = Alignment.Center) {
+                                    androidx.compose.foundation.Image(img, tr("WhatsApp link QR code"), modifier = Modifier.padding(8.dp).fillMaxWidth(0.7f).background(androidx.compose.ui.graphics.Color.White))
+                                }
+                            } ?: SkeletonRows(3)
+                            Steps(listOf(Step(tr("Open the second WhatsApp (WhatsApp Business), not your own.")), Step(tr("Settings › Linked devices › Link a device.")), Step(tr("Scan this code. This page turns to “Linked” by itself."))), {})
+                        }
+                        TextButton(onClick = { run("/api/whatsapp/unlink") }, enabled = !busy, modifier = Modifier.padding(horizontal = 8.dp)) { Text(tr("Cancel")) }
+                    }
+                    SetFoot(tr("Taskdesk shows up on the phone as a linked device (like WhatsApp Web), named “Taskdesk”. You can remove it there any time: Settings › Linked devices."))
+                    s.error?.let { NoteRow(Note(false, it)) }
+                }
             }
         }
         if (s.line == null && linked && others.isNotEmpty()) ShareLine(call, s.number, others, offline)
-        if (s.line == null) {
+        if (s.line == null && (linked || s.allow.isNotEmpty())) {
             Head(tr("Who may write to the assistant"))
             s.allow.forEach { n ->
                 LabeledRow("+$n", mono = true) { TextButton(onClick = { saveAllow(s.allow - n) }, enabled = !busy && !offline) { Text(tr("Remove")) } }
@@ -850,7 +922,7 @@ private fun ShareLine(call: SettingsCall, number: String?, others: List<PersonRe
 /** The three levels of a key (web Secrets.tsx LEVELS): id, label, what it means. */
 private val LEVELS = listOf(
     Triple("free", "Fills at once", "Taskdesk and your agents use it without asking you"), // i18n-ignore: translated where shown
-    Triple("approval", "Asks you", "A task asks you first, on your phone or computer (face or fingerprint)"), // i18n-ignore: translated where shown
+    Triple("approval", "Asks you", "A chat asks you first, on your phone or computer (face or fingerprint)"), // i18n-ignore: translated where shown
     Triple("never", "Never for agents", "Only you, on your own devices"), // i18n-ignore: translated where shown
 )
 /** A level the key cannot move to from here (web `from` in SecretDetail): out of an approval level, or into one without a
@@ -912,7 +984,7 @@ internal fun SecretsPage(call: SettingsCall, offline: Boolean, onBack: () -> Uni
         Block("")
         SettingsRow(tr(S.NEW_KEY), enabled = !offline) { creating = true; open = null }
         if (creating) NewSecret(call, page?.devices == true, offline, onNote = { note = it }) { id -> creating = false; reload(); if (id != null) open = id }
-        val p = page ?: run { if (note == null) Plain(tr("Loading…")); return@ColumnPage }
+        val p = page ?: run { if (note == null) SkeletonRows(3); return@ColumnPage }
         val failedMoves = p.move?.failed.orEmpty()
         val moveError = p.move?.error
         if (moveError != null) NoteRow(Note(false, tr("Moving your keys into the vaults did not run yet: {why}. Taskdesk tries again at its next start.", "why" to moveError)))
@@ -990,15 +1062,33 @@ private fun SecretDetail(call: SettingsCall, r: SecretRow, devices: Boolean, off
     var value by remember(r.id) { mutableStateOf("") }
     var busy by remember(r.id) { mutableStateOf<String?>(null) }
     var drop by remember(r.id) { mutableStateOf(false) }
+    /** The value while it is shown (Show, after the phone's own check); gone with Hide or when the app leaves the front. */
+    var shown by remember(r.id) { mutableStateOf<String?>(null) }
+    val ctx = LocalContext.current
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { shown = null }
     val svc = r.service.takeIf { it != "taskdesk" }
     fun act(what: String, block: suspend () -> Unit) {
         busy = what
         scope.launch { runCatching { block() }.onFailure { onNote(failed(it)) }; busy = null }
     }
+    /** Show (fingerprint, face or the screen lock right before the call) or Hide. The person's own No stays silent. */
+    fun reveal() {
+        if (shown != null) { shown = null; return }
+        act("reveal") {
+            try {
+                Auth.confirm(tr("Show the value of {name}", "name" to r.name), r.vaultName ?: r.name)
+            } catch (e: Cancelled) {
+                return@act
+            }
+            shown = call.send<SecretValue>("/api/secrets/reveal", buildMap { put("name", r.name); svc?.let { put("service", it) } }).value
+        }
+    }
     Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
         SetFoot(r.vaultName?.let { tr("Key · vault {vault}", "vault" to it) } ?: tr("A connector waits for this key"))
-        // The value never comes to the phone: only whether it is set.
-        if (r.missing != true) InfoRow(tr("Value"), if (r.level == "free") "•".repeat(12) else tr("Opens only on your phone or computer")) // i18n-ignore: a mask
+        if (r.missing != true && r.level == "free") LabeledRow(tr("Value"), shown ?: "•".repeat(12)) { // i18n-ignore: a mask
+            OutlinedButton(onClick = { reveal() }, enabled = busy == null && !offline) { Text(if (shown != null) tr("Hide") else tr("Show")) }
+            shown?.let { v -> TextButton(onClick = { copySecret(ctx, r.name, v); onNote(Note(true, tr("{what} copied.", "what" to r.name))) }) { Text(tr("Copy")) } }
+        } else if (r.missing != true) InfoRow(tr("Value"), tr("Opens only on your phone or computer"))
         if (r.missing != true) LevelChips(r.level ?: "free", enabled = { to -> !levelLocked(r.level, to, devices) && busy != "level" }) { l ->
             act("level") { val x = call.send<SecretSaved>("/api/secrets/level", mapOf("name" to r.name, "service" to svc, "level" to l)); onNote(Note(true, tr("{name} is in {vault} now.", "name" to r.name, "vault" to x.vault))); reload() }
         }
@@ -1038,11 +1128,21 @@ private fun SecretDetail(call: SettingsCall, r: SecretRow, devices: Boolean, off
                 Button(onClick = { replacing = true }, enabled = !offline) { Text(tr("Replace")) }
             }
             Box(Modifier.weight(1f))
-            if (r.missing != true) TextButton(onClick = {
-                if (!drop) drop = true
-                else act("delete") { call("/api/secrets/delete", "POST", mapOf("name" to r.name, "service" to svc)); onNote(Note(true, tr("{name} deleted (in the archive of its vault).", "name" to r.name))); onClose(); reload() }
-            }, enabled = busy == null && !offline) { Text(if (drop) tr("Click again to delete") else tr("Delete"), color = if (drop) LocalPalette.current.danger else LocalPalette.current.ink) }
+            if (r.missing != true) TextButton(onClick = { drop = true }, enabled = busy == null && !offline) { Text(tr("Delete")) }
         }
+        // Delete asks first in a dialog (the web's confirm dialog): Cancel or the red Delete.
+        if (drop) AlertDialog(
+            onDismissRequest = { drop = false },
+            title = { Text(tr("Delete {name}?", "name" to r.name)) },
+            text = { Text(tr("Agents can no longer use it. It stays in the archive of its vault.")) },
+            confirmButton = {
+                TextButton(onClick = {
+                    drop = false
+                    act("delete") { call("/api/secrets/delete", "POST", mapOf("name" to r.name, "service" to svc)); onNote(Note(true, tr("{name} deleted (in the archive of its vault).", "name" to r.name))); onClose(); reload() }
+                }) { Text(tr("Delete"), color = LocalPalette.current.danger) }
+            },
+            dismissButton = { TextButton(onClick = { drop = false }) { Text(tr("Cancel")) } },
+        )
         if (r.missing == true) SetFoot(tr("Connectors that need it connect once it is stored"))
         Divider()
     }
@@ -1107,7 +1207,7 @@ internal fun WebhooksPage(call: SettingsCall, offline: Boolean, onBack: () -> Un
         Head(tr(W.ACTIVE))
         val list = items
         when {
-            list == null && loadError == null -> Plain(tr("Loading…"))
+            list == null && loadError == null -> SkeletonRows(3)
             loadError != null -> LabeledRow(loadError!!) { OutlinedButton(onClick = { scope.launch { load() } }) { Text(tr("Try again")) } }
             list!!.isEmpty() -> InfoRow(tr("No incoming webhooks yet"), tr("Off"))
             else -> list.forEach { item ->
@@ -1135,20 +1235,172 @@ internal fun WebhooksPage(call: SettingsCall, offline: Boolean, onBack: () -> Un
             }
         }
         if (!adding) SettingsRow(tr(W.NEW_WEBHOOK), enabled = !offline) { adding = true }
-        SetFoot(tr("Start a task from CI, Sentry, or a form. A webhook runs with your full agent rights and is as powerful as you are: payloads from public sources (issue titles, alert text) can carry instructions. Off by default; reachable only where you expose Taskdesk (a reverse proxy with a public name)."))
+        SetFoot(tr("Start a chat from CI, Sentry, or a form. A webhook runs with your full agent rights and is as powerful as you are: payloads from public sources (issue titles, alert text) can carry instructions. Off by default; reachable only where you expose Taskdesk (a reverse proxy with a public name)."))
 
         if (adding) {
             Head(tr(W.CREATE))
             SetFoot(tr("POST JSON with text (required), plus optional title, cwd, taskId, and source. Limited to 10 requests per minute per valid token and 64 KiB per payload; text is marked as untrusted input for the agent."))
             Field(name, { name = it.take(80) }, tr(W.NAME), tr("GitHub CI, Sentry alerts…"), onDone = { create() })
-            SetFoot(tr("Shown on tasks started by this webhook"))
+            SetFoot(tr("Shown on chats started by this webhook"))
             Field(cwd, { cwd = it }, tr(W.DEFAULT_FOLDER), tr("~/code/app (optional)"), mono = true, onDone = { create() })
             SetFoot(tr("Optional folder when the payload does not pass one"))
-            SwitchRow(tr(W.MAY_REPLY), tr("Off by default so an external payload cannot inject messages into unrelated active tasks."), allowReply, true) { allowReply = it }
+            SwitchRow(tr(W.MAY_REPLY), tr("Off by default so an external payload cannot inject messages into unrelated active chats."), allowReply, true) { allowReply = it }
             LabeledRow(tr(W.SECRET_TOKEN), error) {
                 TextButton(onClick = { adding = false }) { Text(tr("Cancel")) }
                 Button(onClick = { create() }, enabled = !busy && name.isNotBlank() && !offline) { Text(if (busy) tr("Creating…") else tr("Create webhook")) }
             }
+        }
+    }
+}
+
+// ---- GitHub ----
+
+/** Where self-hosters read how to register their own GitHub App (the web's GITHUB_APP_DOCS). */
+private const val GITHUB_APP_DOCS = "https://github.com/taskdeskdev/taskdesk/blob/master/docs/github-app.md"
+
+/**
+ * Settings › GitHub (the web's `connector-github`, web/GithubSettings.tsx): the one GitHub sign-in of the person's agents
+ * (git, gh and the github connector; GitHub's device code, the code here and GitHub's page in the browser), the GitHub
+ * App it goes through, Pick repositories (GitHub's install page through `openUrl`: Custom Tabs or the browser, as
+ * Settings › App › Open links in says), and under Use your own GitHub App a self-hoster's own app (slug + client ID,
+ * GithubAppRule first, the server checks again) or back to Taskdesk Agents. Sign out asks first.
+ */
+@Composable
+internal fun GithubPage(call: SettingsCall, offline: Boolean, openUrl: (String) -> Unit, onBack: () -> Unit) {
+    val G = SettingsTree.Github
+    val p = LocalPalette.current
+    val scope = rememberCoroutineScope()
+    var app by remember { mutableStateOf<GithubAppState?>(null) }
+    // The login (`gh auth status` through the setup checklist): null while it loads, "" when not signed in.
+    var login by remember { mutableStateOf<String?>(null) }
+    var slug by remember { mutableStateOf("") }
+    var clientId by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var note by remember { mutableStateOf<Note?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var leaving by remember { mutableStateOf(false) }
+    var signedOut by remember { mutableStateOf(false) }
+    var confirmSignOut by remember { mutableStateOf(false) }
+    var code by remember { mutableStateOf<Pair<String, GithubDevice?>?>(null) }
+
+    suspend fun load() {
+        runCatching { call.read<GithubAppState>("/api/github/app") }.onSuccess { a ->
+            if (a.own) {
+                if (slug.isEmpty()) slug = a.slug
+                if (clientId.isEmpty()) clientId = a.clientId
+            }
+            app = a
+        }
+        runCatching { call.read<JsonObject>("/api/setup-items") }.onSuccess { page ->
+            val gh = (page["items"] as? JsonArray)?.mapNotNull { it as? JsonObject }?.firstOrNull { (it["id"] as? JsonPrimitive)?.contentOrNull == "github" }
+            val done = (gh?.get("state") as? JsonPrimitive)?.contentOrNull == "done"
+            login = if (done) (gh?.get("detail") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: tr("Signed in") else ""
+        }
+    }
+    // Read again every 5 s while the page shows (the web's page does the same): a sign-in on another device shows.
+    LaunchedEffect(Unit) { while (true) { load(); delay(5_000) } }
+
+    val typedSlug = slug.trim()
+    val typedId = clientId.trim()
+    val unchanged = app?.let { it.own && typedSlug == it.slug && typedId == it.clientId } ?: false
+
+    fun save(own: Boolean) {
+        if (busy) return
+        if (own) GithubAppRule.problem(typedSlug, typedId)?.let { error = it; return }
+        error = null; busy = true
+        scope.launch {
+            runCatching { call.send<GithubAppState>("/api/github/app", if (own) mapOf("slug" to typedSlug, "clientId" to typedId) else mapOf("reset" to true)) }
+                .onSuccess { r ->
+                    app = r
+                    if (!own) { slug = ""; clientId = "" }
+                    signedOut = r.signedOut == true
+                    if (signedOut) login = ""
+                    note = Note(true, if (r.own) tr("Uses your GitHub App {slug} now", "slug" to r.slug) else tr("Uses Taskdesk Agents now"))
+                }
+                .onFailure { error = it.message ?: tr("Failed.") }
+            busy = false
+        }
+    }
+    fun signOut() {
+        leaving = true
+        scope.launch {
+            runCatching { call("/api/github/logout", "POST", emptyMap()) }
+                .onSuccess { login = ""; signedOut = false; note = Note(true, tr("Signed out of GitHub")); load() }
+                .onFailure { note = failed(it) }
+            leaving = false
+        }
+    }
+    // GitHub by device code (the same calls as Connectors and the first start); the code shows until it ends.
+    fun signIn() {
+        if (code != null) return
+        scope.launch {
+            runCatching { (json.parseToJsonElement(call("/api/github/login", "POST", mapOf("star" to false))) as? JsonObject)?.get("terminalId")?.let { (it as? JsonPrimitive)?.contentOrNull }?.takeIf { it.isNotBlank() } ?: error(tr("The sign-in did not finish. Try again.")) }
+                .onSuccess { code = it to null }
+                .onFailure { note = Note(false, "GitHub: ${it.message}") } // i18n-ignore: a name
+        }
+    }
+    LaunchedEffect(code?.first) {
+        val id = code?.first ?: return@LaunchedEffect
+        var misses = 0
+        while (true) {
+            val s = runCatching { call.read<GithubDevice>("/api/github/login/" + enc(id)) }.getOrNull()
+            misses = if (s == null) misses + 1 else 0
+            if (s != null && !s.done) code = id to s
+            else if (s != null || misses >= 5) {
+                note = if (s?.ok == true) Note(true, tr("GitHub is connected")) else Note(false, tr("The sign-in did not finish. Try again."))
+                if (s?.ok == true) signedOut = false
+                code = null
+                load()
+                return@LaunchedEffect
+            }
+            delay(2_000)
+        }
+    }
+
+    if (confirmSignOut) AlertDialog(
+        onDismissRequest = { confirmSignOut = false },
+        title = { Text(tr("Sign out of GitHub?")) },
+        text = { Text(tr("Your agents lose GitHub until you sign in again.")) },
+        confirmButton = { TextButton(onClick = { confirmSignOut = false; signOut() }) { Text(tr("Sign out"), color = p.danger) } },
+        dismissButton = { TextButton(onClick = { confirmSignOut = false }) { Text(tr("Cancel")) } },
+    )
+
+    ColumnPage(tr(SettingsTree.section("connector-github").key), onBack) {
+        SetFoot(tr("One sign-in for your agents: git, gh and the github connector reach only the repositories you pick."))
+        if (signedOut) {
+            NoteRow(Note(false, tr("The old GitHub sign-in belonged to the other app and is gone. Sign in again.")))
+            Row(Modifier.padding(horizontal = 16.dp)) { Button(onClick = { signIn() }, enabled = !offline && code == null) { Text(tr("Sign in to GitHub")) } }
+        }
+        code?.let { (_, s) -> GithubCodePanel(s) }
+        NoteRow(note)
+        Spacer8()
+        val l = login
+        LabeledRow(tr(G.SIGNED_IN), when { l == null -> tr("Loading…"); l.isNotEmpty() -> tr("Signed in as {login}", "login" to l); else -> null }) {
+            when {
+                l == null -> {}
+                l.isNotEmpty() -> TextButton(onClick = { confirmSignOut = true }, enabled = !leaving && !offline) { Text(tr("Sign out")) }
+                else -> Button(onClick = { signIn() }, enabled = !offline && code == null) { Text(tr("Sign in to GitHub")) }
+            }
+        }
+        LabeledRow(tr(G.APP), app?.let { if (it.own) tr("{slug} (your own)", "slug" to it.slug) else "Taskdesk Agents" } ?: tr("Loading…")) // i18n-ignore: the app's name
+        LabeledRow(tr(G.REPOSITORIES), tr("Pick the repositories agents may code in, on GitHub")) {
+            OutlinedButton(onClick = { app?.installUrl?.takeIf { it.startsWith("https://") }?.let(openUrl) }, enabled = app != null) { Text(tr("Pick repositories")) }
+        }
+        SetFoot(tr("The app your GitHub sign-in goes through. Its token reaches only the repositories you install it on."))
+
+        Head(tr(G.USE_OWN))
+        LabeledRow(tr(G.OWN_APP)) { TextButton(onClick = { openUrl(GITHUB_APP_DOCS) }) { Text(tr("How to set one up")) } }
+        SetFoot(tr("For a server you run yourself: register a GitHub App of your own with device flow on (no secret needed) and the same permissions as Taskdesk Agents. Whoever owns an app can see where it is installed, so with Taskdesk Agents the Taskdesk team can; with your own app nobody else can. Changing the app signs you out of GitHub. Bug reports as GitHub issues need Taskdesk Agents; with your own app, send them privately."))
+        Field(slug, { slug = it }, tr(G.SLUG), "my-taskdesk-agents", mono = true, enabled = !busy) // i18n-ignore: an example slug
+        SetFoot(tr("The last part of github.com/apps/<slug>"))
+        Field(clientId, { clientId = it }, tr(G.CLIENT_ID), "Iv23li…", mono = true, enabled = !busy, onDone = { if (!unchanged) save(true) }) // i18n-ignore: an example client ID
+        SetFoot(tr("On the app's settings page on GitHub: starts with Iv1. or Iv23 (not the app ID number)"))
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { save(true) }, enabled = !busy && !unchanged && typedSlug.isNotEmpty() && typedId.isNotEmpty() && !offline) { Text(if (busy) tr("Saving…") else tr("Use this app")) }
+        }
+        error?.let { NoteRow(Note(false, it)) }
+        if (app?.own == true) LabeledRow(tr(G.BACK_TO_DEFAULT)) {
+            OutlinedButton(onClick = { save(false) }, enabled = !busy && !offline) { Text(tr("Use Taskdesk Agents")) }
         }
     }
 }
@@ -1162,16 +1414,17 @@ internal fun siteOf(text: String): String {
 }
 
 /**
- * Settings › Agent browser (web AgentBrowserPage): on a server the live view (the app's own, the Browser tab), one row
+ * Settings › Agent browser (web AgentBrowserPage): on a server the live view (the app's own, also behind the Chats screen's globe), one row
  * that opens Network exit per site (its own page, like the web's `browser-sites`) and the sites signed out after each
  * task (only an admin changes the two lists); with a paired computer, Your Chrome there (the Taskdesk extension, and
  * retrying failed browser steps on the computer). `server` false: a single computer, only Your Chrome.
  */
 @Composable
-internal fun AgentBrowserPage(call: SettingsCall, admin: Boolean, offline: Boolean, openLive: (() -> Unit)?, server: Boolean = true, computer: Boolean = false, onBack: () -> Unit) {
+internal fun AgentBrowserPage(call: SettingsCall, admin: Boolean, offline: Boolean, openLive: (() -> Unit)?, openUrl: (String) -> Unit = {}, server: Boolean = true, computer: Boolean = false, onBack: () -> Unit) {
     val B = SettingsTree.Browser
     val scope = rememberCoroutineScope()
     var routes by remember { mutableStateOf<BrowserRoutes?>(null) }
+    var homeIp by remember { mutableStateOf<HomeIpStatus?>(null) }
     var sensitive by remember { mutableStateOf<SensitiveSites?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var note by remember { mutableStateOf<Note?>(null) }
@@ -1180,6 +1433,7 @@ internal fun AgentBrowserPage(call: SettingsCall, admin: Boolean, offline: Boole
     var newSensitive by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf("") }
     var query by remember { mutableStateOf("") }
+    var homeIpOpen by remember { mutableStateOf(false) }
     var sitesOpen by remember { mutableStateOf(false) }
     var signOutOpen by remember { mutableStateOf(false) }
     suspend fun load() {
@@ -1191,6 +1445,7 @@ internal fun AgentBrowserPage(call: SettingsCall, admin: Boolean, offline: Boole
                 newExit = if (newExit in own) newExit else if ("careful" in own) "careful" else own.firstOrNull() ?: ""
             }
             .onFailure { error = it.message }
+        homeIp = runCatching { call.read<HomeIpStatus>("/api/browser/home-ip") }.getOrNull()
         sensitive = runCatching { call.read<SensitiveSites>("/api/browser/sensitive") }.getOrElse { SensitiveSites() }
     }
     LaunchedEffect(server) { if (server) load() }
@@ -1214,6 +1469,12 @@ internal fun AgentBrowserPage(call: SettingsCall, admin: Boolean, offline: Boole
     }
     val r = routes
 
+    if (homeIpOpen) {
+        androidx.activity.compose.BackHandler { homeIpOpen = false }
+        HomeIpPage(call, admin, offline, openUrl, initial = homeIp, onChange = { homeIp = it }) { homeIpOpen = false }
+        return
+    }
+
     // Agent browser › Network exit per site (the web's `browser-sites`): All other sites, Add a site, a search once the
     // list is long, then one block per exit with its sites.
     if (sitesOpen) {
@@ -1223,7 +1484,7 @@ internal fun AgentBrowserPage(call: SettingsCall, admin: Boolean, offline: Boole
             NoteRow(note)
             error?.let { e -> LabeledRow(e) { OutlinedButton(onClick = { scope.launch { load() } }) { Text(tr("Try again")) } } }
             Block("")
-            InfoRow(tr(B.ALL_OTHER), if (r == null) tr("Loading…") else if (r.defaultExit.startsWith("direct")) tr("The server's own internet address") else tr("The server's default proxy"))
+            InfoRow(tr(B.ALL_OTHER), if (r == null) tr("Loading…") else if (r.defaultExit.startsWith("direct")) tr("The server's own internet address") else tr("The server's default proxy"), loading = r == null && error == null)
             val own = r?.exits.orEmpty().filter { it != "default" }.map { it to exitName(it) }
             if (admin && r != null && own.isNotEmpty() && newExit.isNotEmpty()) {
                 Text(tr(B.ADD_SITE), color = LocalPalette.current.ink, modifier = Modifier.padding(start = 16.dp, top = 8.dp))
@@ -1266,7 +1527,7 @@ internal fun AgentBrowserPage(call: SettingsCall, admin: Boolean, offline: Boole
             NoteRow(note)
             val sen = sensitive
             when {
-                sen == null -> Plain(tr("Loading…"))
+                sen == null -> SkeletonRows(3)
                 sen.sites.isEmpty() -> Plain(tr("No sites yet"))
                 else -> sen.sites.forEach { site ->
                     LabeledRow(site) { if (sen.canEditSites) TextButton(onClick = { saveSensitive(sen.sites - site) }, enabled = busy != "sensitive" && !offline) { Text(tr("Remove")) } }
@@ -1287,16 +1548,24 @@ internal fun AgentBrowserPage(call: SettingsCall, admin: Boolean, offline: Boole
                 }
             }
 
-            SetFoot((if (sen != null && !sen.canEditSites) tr("Only an admin changes this list.") + " " else "") + tr("Production dashboards and other sensitive sites: their sign-ins are deleted when a task's turn ends, so no agent stays signed in."))
+            SetFoot((if (sen != null && !sen.canEditSites) tr("Only an admin changes this list.") + " " else "") + tr("Production dashboards and other sensitive sites: their sign-ins are deleted when a chat's turn ends, so no agent stays signed in."))
         }
         return
     }
 
     ColumnPage(tr(SettingsTree.section("browser").key), onBack) {
         if (server) {
-            SetFoot(tr("The Chrome on this server that agents use for websites. Sign-ins made there stay for later tasks."))
+            SetFoot(tr("The Chrome on this server that agents use for websites. Sign-ins made there stay for later chats."))
             Block("")
             if (openLive != null) SettingsRow(tr(B.LIVE_VIEW), value = tr("Watch the agents, sign in to a site yourself, paste a key"), onClick = openLive)
+            val hip = homeIp
+            val hipSummary = when {
+                hip == null -> tr("Loading…")
+                !hip.set -> tr("Not set up")
+                hip.always -> tr("On for every site")
+                else -> tr("On for {n} sites", "n" to hip.sites.count { it.on })
+            }
+            SettingsRow(tr(B.HOME_IP), value = hipSummary, loading = hip == null && error == null) { homeIpOpen = true }
             // One line for the sites page's row: how many sites go out another way, by exit (the web's summary).
             val counts = r?.sites?.values?.groupingBy { it }?.eachCount().orEmpty()
             val summary = when {
@@ -1304,14 +1573,16 @@ internal fun AgentBrowserPage(call: SettingsCall, admin: Boolean, offline: Boole
                 counts.isEmpty() -> tr("Every site uses the default exit")
                 else -> counts.entries.sortedBy { it.key }.joinToString(" · ") { tr("{n} sites through {exit}", "n" to it.value, "exit" to exitName(it.key, true)) }
             }
-            SettingsRow(tr(B.EXITS), value = summary) { sitesOpen = true }
+            SettingsRow(tr(B.EXITS), value = summary, loading = r == null && error == null) { sitesOpen = true }
             NoteRow(note)
             error?.let { e -> LabeledRow(e) { OutlinedButton(onClick = { scope.launch { load() } }) { Text(tr("Try again")) } } }
 
             val senCount = sensitive?.sites?.size
-            SettingsRow(tr(B.SIGN_OUT), value = when (senCount) { null -> tr("Loading…"); 0 -> tr("No sites yet"); 1 -> tr("{n} site", "n" to 1); else -> tr("{n} sites", "n" to senCount) }) { signOutOpen = true }
-            SetFoot(tr("Production dashboards and other sensitive sites: their sign-ins are deleted when a task's turn ends, so no agent stays signed in."))
+            SettingsRow(tr(B.SIGN_OUT), loading = senCount == null && error == null, value = when (senCount) { null -> tr("Loading…"); 0 -> tr("No sites yet"); 1 -> tr("{n} site", "n" to 1); else -> tr("{n} sites", "n" to senCount) }) { signOutOpen = true }
+            SetFoot(tr("Production dashboards and other sensitive sites: their sign-ins are deleted when a chat's turn ends, so no agent stays signed in."))
         }
+        // Taskdesk Chrome: a Chrome profile of its own on the person's computer (a single computer: the only part here).
+        TaskdeskChromeRows(call, offline)
         // Your Chrome: the person's own Chrome on their computer (server/chromebridge.ts) and the retry there.
         if (computer) {
             if (!server) NoteRow(note)
@@ -1322,18 +1593,102 @@ internal fun AgentBrowserPage(call: SettingsCall, admin: Boolean, offline: Boole
     }
 }
 
+/**
+ * Settings › Agent browser › Home IP (the web's `HomeIpPage`, GET/POST /api/browser/home-ip): residential proxy as the
+ * careful exit. Admin permissions match the server route (`canEdit` for proxy login/removal, `admin` for toggles).
+ */
+@Composable
+internal fun HomeIpPage(
+    call: SettingsCall,
+    admin: Boolean,
+    offline: Boolean,
+    openUrl: (String) -> Unit,
+    initial: HomeIpStatus? = null,
+    onChange: (HomeIpStatus) -> Unit = {},
+    onBack: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var status by remember { mutableStateOf(initial) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var note by remember { mutableStateOf<Note?>(null) }
+    var address by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf("") }
+    suspend fun load() {
+        error = null
+        runCatching { call.read<HomeIpStatus>("/api/browser/home-ip") }
+            .onSuccess { status = it; onChange(it) }
+            .onFailure { error = it.message }
+    }
+    LaunchedEffect(Unit) { load() }
+    fun save(body: Map<String, Any?>, key: String, done: ((HomeIpStatus) -> String)? = null, after: () -> Unit = {}) {
+        busy = key
+        scope.launch {
+            runCatching { call.send<HomeIpStatus>("/api/browser/home-ip", body) }
+                .onSuccess { r ->
+                    status = r
+                    onChange(r)
+                    if (done != null) note = Note(true, done(r))
+                    after()
+                }
+                .onFailure { note = failed(it) }
+            busy = ""
+        }
+    }
+    fun setUp() {
+        val trimmed = address.trim()
+        if (trimmed.isEmpty() || busy.isNotEmpty() || offline) return
+        save(mapOf("upstream" to trimmed), "setup", done = { r -> tr("The home IP works: sites now see {ip}", "ip" to (r.ip ?: "?")) }) { address = "" }
+    }
+
+    ColumnPage(tr(SettingsTree.Browser.HOME_IP), onBack) {
+        SetFoot(tr("A home internet address for the server browser. Sites that ban accounts or block servers see a home instead of a datacenter, and agents act at a person's pace there."))
+        NoteRow(note)
+        error?.let { e -> LabeledRow(e) { OutlinedButton(onClick = { scope.launch { load() } }) { Text(tr("Try again")) } } }
+        val st = status
+        when {
+            st == null -> if (error == null) SkeletonRows(3)
+            !st.set -> {
+                Head(tr("Set up"))
+                LabeledRow(tr("Recommended provider"), sub = "${st.provider.name} · ${tr(st.provider.product)}") {
+                    if (st.provider.url.isNotBlank()) OutlinedButton(onClick = { openUrl(st.provider.url) }) { Text(tr("Open {name}", "name" to st.provider.name)) }
+                }
+                if (st.canEdit) {
+                    Field(address, { address = it }, tr("Proxy address"), "http://user:password@host:port", secret = true, enabled = busy.isEmpty() && !offline, onDone = ::setUp)
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.End) {
+                        Button(onClick = ::setUp, enabled = address.isNotBlank() && busy.isEmpty() && !offline) { Text(tr("Check and save")) }
+                    }
+                }
+                SetFoot(if (st.canEdit) tr("Buy one static residential (ISP) proxy, best in your own country, and paste its address with the login. Taskdesk checks it, then puts the recommended sites on it. The login stays on this server and never shows again.") else tr("Only an admin of this server sets up the home IP."))
+            }
+            else -> {
+                Block("")
+                LabeledRow(tr(SettingsTree.Browser.HOME_IP), sub = "${st.host.orEmpty()} · ${if (st.source == "server") tr("set up by this server's settings") else tr("set up here")}") {
+                    if (st.source == "app" && st.canEdit) {
+                        OutlinedButton(onClick = { save(mapOf("remove" to true), "remove", done = { tr("Home IP removed: sites use the server's own address again") }) }, enabled = busy.isEmpty() && !offline) { Text(tr("Remove")) }
+                    }
+                }
+                SwitchRow(tr("Every site through the home IP"), tr("Off: only the sites below. On: every site, and the switches below no longer matter."), st.always, admin && busy.isEmpty() && !offline) { v ->
+                    save(mapOf("always" to v), "always")
+                }
+                val onCount = st.sites.count { it.on }
+                val sitesTitle = tr("Recommended sites")
+                Head("$sitesTitle · $onCount/${st.sites.size}") // i18n-ignore
+                st.sites.forEach { x ->
+                    val reason = if (x.why == "locks") tr("may lock accounts signed in from a server") else tr("often blocks servers")
+                    SwitchRow(x.site, "${x.who} · $reason", x.on, admin && !st.always && busy != x.site && !offline) { v ->
+                        save(mapOf("site" to x.site, "on" to v), x.site)
+                    }
+                }
+                SetFoot(if (admin) tr("A site you turn off goes out the server's own way, and Taskdesk does not warn about it again.") else tr("Only an admin changes this list."))
+            }
+        }
+    }
+}
+
 // ---- Team ----
 
 /** What root is at while it sets a person up (the web's STEP_LABEL). */
 private val SETUP_STEPS = mapOf("account" to "Creating account…", "gateway" to "Setting up connectors…", "invite" to "Making invite link…") // i18n-ignore (English keys; tr translates)
-
-/** A text that softly pulses while Taskdesk waits (the web's Shimmer). */
-@Composable
-private fun Pulsing(text: String) {
-    val pal = LocalPalette.current
-    val a by rememberInfiniteTransition(label = "pulse").animateFloat(0.45f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "alpha")
-    Text(text, color = pal.inkMuted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.alpha(a))
-}
 
 /** One person on Settings › Team: the step root is at, the invite (Invited, time left, Copy invite link or New link) or
  *  the role on the right; a tap on another person's row opens New invite link (while invited), Make admin / Make member
@@ -1351,7 +1706,7 @@ private fun PersonRow(
     if (step != null) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(title, color = pal.ink, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Pulsing(tr(SETUP_STEPS[step] ?: "Creating account…")) // i18n-ignore
+            ShimmerText(tr(SETUP_STEPS[step] ?: "Creating account…")) // i18n-ignore
         }
         return
     }
@@ -1380,7 +1735,7 @@ private fun PersonRow(
     }
     if (confirming) {
         Column(Modifier.fillMaxWidth().background(pal.danger.copy(alpha = 0.10f)).padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Text(tr("{name} can no longer sign in; their tasks and files stay on the server.", "name" to p.name), color = pal.ink, style = MaterialTheme.typography.bodyMedium)
+            Text(tr("{name} can no longer sign in; their chats and files stay on the server.", "name" to p.name), color = pal.ink, style = MaterialTheme.typography.bodyMedium)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 TextButton(onClick = onCancel, enabled = enabled) { Text(tr("Cancel")) }
                 TextButton(onClick = onRemove, enabled = enabled) { Text(tr("Remove"), color = pal.danger) }
@@ -1471,9 +1826,9 @@ internal fun PeoplePage(call: SettingsCall, offline: Boolean, onBack: () -> Unit
         }
     }
     ColumnPage(tr(SettingsTree.section("people").key), onBack, actions = {
-        if (d != null) Button(onClick = { if (adding) closeAdd() else adding = true }, enabled = installed && !offline) { Text(tr("Add person")) }
+        if (d != null) TextButton(onClick = { if (adding) closeAdd() else adding = true }, enabled = installed && !offline) { Text(tr("Add person")) }
     }) {
-        SetFoot(tr("Everyone who can sign in to this server. Each person has their own tasks, keys and connectors."))
+        SetFoot(tr("Everyone who can sign in to this server. Each person has their own chats, keys and connectors."))
         error?.let { NoteRow(Note(false, it)) }
         NoteRow(note)
         if (d != null && st?.installed == false) NoteRow(Note(false, tr("This server cannot add people from the app yet. An admin runs scripts/install-server.sh once, with TASKDESK_MULTIPLAYER=1.")))
@@ -1490,7 +1845,7 @@ internal fun PeoplePage(call: SettingsCall, offline: Boolean, onBack: () -> Unit
                 Button(onClick = { add() }, enabled = canAdd) { Text(tr("Add")) }
             }
         }
-        if (d == null) Plain(tr("Loading…"))
+        if (d == null) SkeletonRows(3)
         d?.let { dd ->
             val admins = dd.people.count { it.admin && it.setup == null }
             dd.people.forEach { p: AdminPerson ->
